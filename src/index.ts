@@ -100,7 +100,7 @@ export class ReplicatedDocsMCP extends McpAgent {
 					},
 					body: JSON.stringify({
 						query,
-						hitsPerPage: hitsPerPage * 3, // over-fetch to account for dedup
+						hitsPerPage: hitsPerPage * 5, // over-fetch to find content hits for dedup
 						attributesToRetrieve: ["hierarchy", "url", "content", "type"],
 						attributesToSnippet: ["content:40"],
 					}),
@@ -140,14 +140,23 @@ export class ReplicatedDocsMCP extends McpAgent {
 					// Use the first hit for title (usually the most relevant heading)
 					const titleHit = hits[0];
 
+					// Build snippet: prefer content, fall back to hierarchy breadcrumb
+					let snippet =
+						bestHit._snippetResult?.content?.value?.replace(/<[^>]*>/g, "") ||
+						bestHit.content ||
+						"";
+					if (!snippet) {
+						const h = bestHit.hierarchy;
+						snippet = [h.lvl0, h.lvl1, h.lvl2, h.lvl3]
+							.filter(Boolean)
+							.join(" > ");
+					}
+
 					results.push({
 						title: titleHit.hierarchy.lvl1 || titleHit.hierarchy.lvl0 || "Untitled",
 						section: titleHit.hierarchy.lvl2 || titleHit.hierarchy.lvl3 || null,
 						path: this.resolveToMdPath(pagePath, pathMap),
-						snippet:
-							bestHit._snippetResult?.content?.value?.replace(/<\/?mark>/g, "") ||
-							bestHit.content ||
-							"",
+						snippet,
 						url: titleHit.url,
 					});
 
