@@ -34,6 +34,8 @@ export class ReplicatedDocsMCP extends McpAgent {
 	server = new McpServer({
 		name: "replicated-docs",
 		version: "0.1.0",
+		description:
+			"Search and read Replicated public product docs (docs.replicated.com) — Embedded Cluster, KOTS, Helm, kURL, APIs, and troubleshooting.",
 	});
 
 	// Cache: slug (last path segment) -> full .md path from llms.txt
