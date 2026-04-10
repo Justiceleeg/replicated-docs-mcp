@@ -36,6 +36,43 @@ export class ReplicatedDocsMCP extends McpAgent {
 		version: "0.1.0",
 	});
 
+	// Cache: slug (last path segment) -> full .md path from llms.txt
+	private pathMap: Map<string, string> | null = null;
+	private pathMapFetchedAt = 0;
+	private static CACHE_TTL = 3600_000; // 1 hour
+
+	private async getPathMap(): Promise<Map<string, string>> {
+		const now = Date.now();
+		if (this.pathMap && now - this.pathMapFetchedAt < ReplicatedDocsMCP.CACHE_TTL) {
+			return this.pathMap;
+		}
+
+		const res = await fetch(`${DOCS_BASE_URL}/llms.txt`);
+		if (!res.ok) return this.pathMap || new Map();
+
+		const text = await res.text();
+		const map = new Map<string, string>();
+
+		// Parse lines like: - [Title](https://docs.replicated.com/path/to/page.md): description
+		const linkRegex = /\[.*?\]\(https:\/\/docs\.replicated\.com\/(.*?\.md)\)/g;
+		let match;
+		while ((match = linkRegex.exec(text)) !== null) {
+			const mdPath = match[1];
+			const slug = mdPath.replace(/\.md$/, "").split("/").pop()!;
+			map.set(slug, mdPath);
+		}
+
+		this.pathMap = map;
+		this.pathMapFetchedAt = now;
+		return map;
+	}
+
+	private resolveToMdPath(algoliaPath: string, pathMap: Map<string, string>): string {
+		const slug = algoliaPath.replace(/^\//, "").split("/").pop()!;
+		const resolved = pathMap.get(slug);
+		return resolved ? `/${resolved}` : algoliaPath;
+	}
+
 	async init() {
 		this.server.tool(
 			"docs_search",
@@ -78,9 +115,16 @@ export class ReplicatedDocsMCP extends McpAgent {
 				}
 
 				const data = (await res.json()) as AlgoliaResponse;
+				const pathMap = await this.getPathMap();
 
-				// Deduplicate by page URL (Algolia indexes per-heading)
-				const seen = new Set<string>();
+				// Group hits by page URL (Algolia indexes per-heading)
+				const hitsByPage = new Map<string, AlgoliaHit[]>();
+				for (const hit of data.hits) {
+					const pagePath = extractPath(hit.url);
+					if (!hitsByPage.has(pagePath)) hitsByPage.set(pagePath, []);
+					hitsByPage.get(pagePath)!.push(hit);
+				}
+
 				const results: Array<{
 					title: string;
 					section: string | null;
@@ -89,20 +133,22 @@ export class ReplicatedDocsMCP extends McpAgent {
 					url: string;
 				}> = [];
 
-				for (const hit of data.hits) {
-					const pagePath = extractPath(hit.url);
-					if (seen.has(pagePath)) continue;
-					seen.add(pagePath);
+				for (const [pagePath, hits] of hitsByPage) {
+					// Prefer a hit with content for a better snippet
+					const bestHit =
+						hits.find((h) => h._snippetResult?.content?.value || h.content) || hits[0];
+					// Use the first hit for title (usually the most relevant heading)
+					const titleHit = hits[0];
 
 					results.push({
-						title: hit.hierarchy.lvl1 || hit.hierarchy.lvl0 || "Untitled",
-						section: hit.hierarchy.lvl2 || hit.hierarchy.lvl3 || null,
-						path: pagePath,
+						title: titleHit.hierarchy.lvl1 || titleHit.hierarchy.lvl0 || "Untitled",
+						section: titleHit.hierarchy.lvl2 || titleHit.hierarchy.lvl3 || null,
+						path: this.resolveToMdPath(pagePath, pathMap),
 						snippet:
-							hit._snippetResult?.content?.value?.replace(/<\/?mark>/g, "") ||
-							hit.content ||
+							bestHit._snippetResult?.content?.value?.replace(/<\/?mark>/g, "") ||
+							bestHit.content ||
 							"",
-						url: hit.url,
+						url: titleHit.url,
 					});
 
 					if (results.length >= hitsPerPage) break;
@@ -142,9 +188,21 @@ export class ReplicatedDocsMCP extends McpAgent {
 			},
 			async ({ path }) => {
 				const normalized = normalizePath(path);
-				const url = `${DOCS_BASE_URL}/${normalized}.md`;
+				let url = `${DOCS_BASE_URL}/${normalized}.md`;
 
-				const res = await fetch(url);
+				let res = await fetch(url);
+
+				// If 404, try resolving via llms.txt path map
+				if (!res.ok) {
+					const pathMap = await this.getPathMap();
+					const slug = normalized.split("/").pop()!;
+					const resolved = pathMap.get(slug);
+					if (resolved) {
+						const resolvedNormalized = normalizePath(resolved);
+						url = `${DOCS_BASE_URL}/${resolvedNormalized}.md`;
+						res = await fetch(url);
+					}
+				}
 
 				if (!res.ok) {
 					return {
